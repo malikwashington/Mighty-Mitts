@@ -3,231 +3,268 @@
 //  Mighty Mitts
 //
 //  Created by Phillip Tennen on 10/03/2024.
+//  Modified to identify each half from its Bluetooth descriptor.
 //
 
 #import "AppDelegate.h"
 #import <CoreBluetooth/CoreBluetooth.h>
+#import <os/log.h>
 
-// Ref: https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Assigned_Numbers/out/en/Assigned_Numbers.pdf?v=1710192432890
-#define BT_BATTERY_SERVICE_UUID @"0x180F"
-#define BT_BATTERY_LEVEL_CHARACTERISTIC @"0x2A19"
+#define BATTERY_SERVICE [CBUUID UUIDWithString:@"180F"]
+#define BATTERY_LEVEL [CBUUID UUIDWithString:@"2A19"]
+#define USER_DESCRIPTION [CBUUID UUIDWithString:@"2901"]
 
-// How often we should ping the keyboard for updates, in seconds
-#define BATTERY_LEVEL_FETCH_INTERVAL_SECONDS 60
+#define POLL_INTERVAL_SECONDS 60
+#define LAST_KEYBOARD_KEY @"LastKeyboardIdentifier"
+#define UNKNOWN_LEVEL (-1)
 
-@interface AppDelegate () <CBCentralManagerDelegate, CBPeripheralDelegate>
-@property (nonatomic, retain) NSStatusItem* menuIcon;
-@property (nonatomic, retain) NSTimer* updateTimer;
-@property (nonatomic, retain) CBCentralManager* bluetoothManager;
-@property (nonatomic, retain) CBPeripheral* selectedKeyboardPeripheral;
-@property (nonatomic, retain) NSArray<CBPeripheral*>* availablePeripherals;
-@property int leftKeyboardBatteryPercent;
-@property int rightKeyboardBatteryPercent;
-// PT: Quick hack to know whether this is the battery reading for the left or right side:
-// In my testing, this callback is always invoked with the left half's battery reading first, then the right half's.
-// So, just use flip flop state to track whether the current reading is for the left or right half.
-// This is obviously not rigorous, but has worked fine in my testing and I'm not sure of a better way offhand.
-@property BOOL isNextUpdateForRightHalf;
+@interface AppDelegate () <CBCentralManagerDelegate, CBPeripheralDelegate, NSMenuDelegate>
+@property (nonatomic, strong) NSStatusItem *menuIcon;
+@property (nonatomic, strong) NSTimer *updateTimer;
+@property (nonatomic, strong) CBCentralManager *bluetoothManager;
+@property (nonatomic, strong) CBPeripheral *keyboard;
+// ZMK describes the peripheral (left) half's level as "Peripheral 0". The central (right) half's
+// level has no description. Both stay nil until the descriptors have been read.
+@property (nonatomic, strong) CBCharacteristic *leftLevel;
+@property (nonatomic, strong) CBCharacteristic *rightLevel;
+@property int leftPercent;
+@property int rightPercent;
+@property (nonatomic, strong) NSDate *lastReading;
 @end
 
 @implementation AppDelegate
 
-- (void)updateMenuButtonText {
-    self.menuIcon.button.title = [NSString stringWithFormat:@"%i%%  %i%%", self.leftKeyboardBatteryPercent, self.rightKeyboardBatteryPercent];
-    // PT: I've found in practice that I need to set up the border each time I  update the button's title.
-    // I assume, but haven't confirmed, that reassigning the button's title creates an entirely new button.
-    self.menuIcon.button.layer.borderWidth = 0.8;
-    self.menuIcon.button.layer.borderColor = [[NSColor blackColor] CGColor];
-    self.menuIcon.button.layer.cornerRadius = 4.0;
-}
-
-- (void)deselectPreviousPeripheral {
-    self.selectedKeyboardPeripheral = nil;
-    self.leftKeyboardBatteryPercent = 0;
-    self.rightKeyboardBatteryPercent = 0;
-    self.isNextUpdateForRightHalf = NO;
-}
-
-- (void)highlightSelectedPeripheralMenuButton {
-    // Update the dropdown menu so that the peripheral that's just been selected has a checkmark, and nothing else has a checkmark
-    // (We'll also implicitly deselect any peripheral that was previously selected).
-    for (NSMenuItem* item in self.menuIcon.menu.itemArray) {
-        // PT: I'm unsure whether this strategy will fail, i.e. if two peripherals can have exactly the same name
-        if ([item.title isEqualToString:self.selectedKeyboardPeripheral.name]) {
-            item.state = NSControlStateValueOn;
-        }
-        else {
-            item.state = NSControlStateValueOff;
-        }
-    }
-}
-
-- (void)peripheralButtonClicked:(NSMenuItem*)sender {
-    // Clear out any state from a previously selected peripheral
-    [self deselectPreviousPeripheral];
-    
-    // Currently, we only have the title of the menu button that was clicked.
-    // This should directly correspond to the name of one of the Bluetooth peripherals that we saw earlier, so pull out the
-    // matching peripheral.
-    NSArray<CBPeripheral*>* foundPeripherals = [self.availablePeripherals filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(id  _Nullable evaluatedObject, NSDictionary<NSString *,id> * _Nullable bindings) {
-        return [((CBPeripheral*)evaluatedObject).name isEqualToString:sender.title];
-    }]];
-    if (foundPeripherals.count != 1) {
-        // PT: Unfortunately we can't use +[NSException raise...] here, as AppKit catches exceptions thrown within a menu bar item callback.
-        // Instead, present the error directly to the user, then exit.
-        NSAlert* errorAlert = [[NSAlert alloc] init];
-        errorAlert.messageText = @"Mighty Mitts Consistency Error";
-        NSArray<NSString*>* matchedTitles = [foundPeripherals valueForKey:@"name"];
-        errorAlert.informativeText = [NSString stringWithFormat:@"Expected to find exactly 1 peripheral in our cached connections list that matches the title of the pressed button (\"%@\"), but found: %@", sender.title, matchedTitles];
-        [errorAlert addButtonWithTitle:@"Quit"];
-        [errorAlert runModal];
-        exit(1);
-        // Just for semantics - we're no longer executing.
-        return;
-    }
-    
-    self.selectedKeyboardPeripheral = foundPeripherals[0];
-    NSLog(@"Selected keyboard peripheral: %@", self.selectedKeyboardPeripheral.name);
-    self.selectedKeyboardPeripheral.delegate = self;
-    // 'Connect' to the peripheral within the context of this app, so we can read the battery level (though the peripheral is already connected to this Mac)
-    [self.bluetoothManager connectPeripheral:self.selectedKeyboardPeripheral options:nil];
-    [self highlightSelectedPeripheralMenuButton];
-}
-
-- (void)refreshAvailablePeripherals {
-    // Discard and recreate the dropdown menu each time we read the available peripherals
-    NSMenu* dropdown = [[NSMenu alloc] init];
-    dropdown.autoenablesItems = YES;
-    self.menuIcon.menu = dropdown;
-    
-    // Bold title view, drawn directly with a text view as the 'section headers' provided by NSMenu were a bit too gray for a call to action
-    NSMenuItem* title = [[NSMenuItem alloc] init];
-    NSTextField* titleTextField = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 250, 20)];
-    titleTextField.bezeled = NO;
-    titleTextField.drawsBackground = NO;
-    titleTextField.editable = NO;
-    titleTextField.selectable = NO;
-    titleTextField.stringValue = @"Select Your Keyboard";
-    titleTextField.font = [NSFont boldSystemFontOfSize:12];
-    titleTextField.alignment = NSTextAlignmentCenter;
-    title.view = titleTextField;
-    [dropdown addItem:title];
-    
-    // Create a button corresponding to each connected peripheral that exposes the BLE Battery Service
-    NSArray<CBUUID*>* serviceUuids = @[[CBUUID UUIDWithString:BT_BATTERY_SERVICE_UUID]];
-    NSArray<CBPeripheral*>* peripherals = [self.bluetoothManager retrieveConnectedPeripheralsWithServices:serviceUuids];
-    for (CBPeripheral* p in peripherals) {
-        NSString* peripheralTitle = [NSString stringWithFormat:@"%@", p.name];
-        [dropdown addItemWithTitle:peripheralTitle action:@selector(peripheralButtonClicked:) keyEquivalent:@""];
-    }
-    // And cache all the peripherals that we saw, so we can map the button press back to a peripheral once the user makes a selection
-    self.availablePeripherals = peripherals;
-    
-    // Add some extra meta controls to the menu
-    [dropdown addItem:[NSMenuItem  separatorItem]];
-    [dropdown addItemWithTitle:@"Manually Refresh Battery" action:@selector(initiateBatteryReading) keyEquivalent:@""];
-    [dropdown addItemWithTitle:@"Refresh Devices List" action:@selector(refreshAvailablePeripherals) keyEquivalent:@""];
-    [dropdown addItem:[NSMenuItem  separatorItem]];
-    [dropdown addItemWithTitle:@"Quit" action:@selector(quitButtonClicked) keyEquivalent:@""];
-    
-    // Ensure any selected peripheral still has the checkmark in the newly constructed menu
-    [self highlightSelectedPeripheralMenuButton];
-}
-
-- (void)quitButtonClicked {
-    NSLog(@"Quit button clicked, exiting now.");
-    exit(0);
-}
-
-- (void)initiateBatteryReading {
-    [self.selectedKeyboardPeripheral discoverServices:@[[CBUUID UUIDWithString:BT_BATTERY_SERVICE_UUID]]];
-}
-
-- (void)applicationDidFinishLaunching:(NSNotification *)aNotification {
-    // Set up Bluetooth
-    self.bluetoothManager = [[CBCentralManager alloc] initWithDelegate:self queue:nil options:nil];
-
-    // Initialize the status bar icon
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
     self.menuIcon = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-    self.menuIcon.button.title = @"No keyboard selected.";
-    
-    // Periodic job to refresh the UI / kick the tires
-    self.updateTimer = [NSTimer timerWithTimeInterval:BATTERY_LEVEL_FETCH_INTERVAL_SECONDS repeats:YES block:^(NSTimer* timer){
-        if (!self.selectedKeyboardPeripheral) {
-            self.menuIcon.button.title = @"No keyboard selected.";
-        }
-        else if (self.selectedKeyboardPeripheral.state == CBPeripheralStateDisconnected) {
-            self.menuIcon.button.title = @"Disconnected.";
-            // Try to reconnect
-            [self.bluetoothManager connectPeripheral:self.selectedKeyboardPeripheral options:nil];
-        }
-        else if (self.selectedKeyboardPeripheral.state == CBPeripheralStateConnecting) {
-            self.menuIcon.button.title = @"Connecting...";
-        }
-        else if (self.selectedKeyboardPeripheral.state == CBPeripheralStateConnected) {
-            [self initiateBatteryReading];
-        }
+    self.menuIcon.menu = [[NSMenu alloc] init];
+    self.menuIcon.menu.delegate = self;
+    [self forgetReadings];
+
+    self.bluetoothManager = [[CBCentralManager alloc] initWithDelegate:self queue:nil];
+
+    __weak AppDelegate *weakSelf = self;
+    self.updateTimer = [NSTimer timerWithTimeInterval:POLL_INTERVAL_SECONDS repeats:YES block:^(NSTimer *timer) {
+        [weakSelf refresh];
     }];
-    [[NSRunLoop currentRunLoop] addTimer:self.updateTimer forMode:NSDefaultRunLoopMode];
+    // Common modes, so the timer also runs while the menu is open
+    [[NSRunLoop mainRunLoop] addTimer:self.updateTimer forMode:NSRunLoopCommonModes];
+}
+
+#pragma mark - Display
+
+- (NSString *)shortTextForPercent:(int)percent {
+    // ZMK reports 0 for the left half when it loses contact with it
+    return percent > 0 ? [NSString stringWithFormat:@"%d%%", percent] : @"--";
+}
+
+- (void)updateTitle {
+    self.menuIcon.button.title = [NSString stringWithFormat:@"L %@  R %@",
+                                  [self shortTextForPercent:self.leftPercent],
+                                  [self shortTextForPercent:self.rightPercent]];
+}
+
+- (void)forgetReadings {
+    self.leftLevel = nil;
+    self.rightLevel = nil;
+    self.leftPercent = UNKNOWN_LEVEL;
+    self.rightPercent = UNKNOWN_LEVEL;
+    self.lastReading = nil;
+    [self updateTitle];
+}
+
+- (NSString *)describeHalf:(NSString *)name percent:(int)percent {
+    if (percent == UNKNOWN_LEVEL) return [NSString stringWithFormat:@"%@: no reading yet", name];
+    if (percent == 0) return [NSString stringWithFormat:@"%@: asleep, off or disconnected", name];
+    return [NSString stringWithFormat:@"%@: %d%%", name, percent];
+}
+
+- (void)addInfo:(NSString *)text toMenu:(NSMenu *)menu {
+    [menu addItemWithTitle:text action:nil keyEquivalent:@""].enabled = NO;
+}
+
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    [menu removeAllItems];
+
+    if (self.bluetoothManager.state == CBManagerStateUnauthorized) {
+        [self addInfo:@"Allow Bluetooth in System Settings > Privacy & Security" toMenu:menu];
+    } else if (self.bluetoothManager.state != CBManagerStatePoweredOn) {
+        [self addInfo:@"Bluetooth is off" toMenu:menu];
+    } else if (self.keyboard && self.keyboard.state != CBPeripheralStateConnected) {
+        [self addInfo:@"Waiting for the keyboard" toMenu:menu];
+    } else {
+        [self addInfo:[self describeHalf:@"Left" percent:self.leftPercent] toMenu:menu];
+        [self addInfo:[self describeHalf:@"Right" percent:self.rightPercent] toMenu:menu];
+        if (self.lastReading) {
+            NSString *time = [NSDateFormatter localizedStringFromDate:self.lastReading
+                                                            dateStyle:NSDateFormatterNoStyle
+                                                            timeStyle:NSDateFormatterMediumStyle];
+            [self addInfo:[@"Last reading: " stringByAppendingString:time] toMenu:menu];
+        }
+    }
+
+    [menu addItem:[NSMenuItem separatorItem]];
+    for (CBPeripheral *candidate in [self connectedKeyboards]) {
+        NSMenuItem *item = [menu addItemWithTitle:candidate.name ?: @"Unnamed device"
+                                           action:@selector(keyboardClicked:) keyEquivalent:@""];
+        item.target = self;
+        item.representedObject = candidate;
+        item.state = [candidate.identifier isEqual:self.keyboard.identifier] ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    [menu addItem:[NSMenuItem separatorItem]];
+    [menu addItemWithTitle:@"Refresh Now" action:@selector(refresh) keyEquivalent:@"r"].target = self;
+    [menu addItemWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"].target = NSApp;
+}
+
+#pragma mark - Choosing a keyboard
+
+- (NSArray<CBPeripheral *> *)connectedKeyboards {
+    if (self.bluetoothManager.state != CBManagerStatePoweredOn) return @[];
+    return [self.bluetoothManager retrieveConnectedPeripheralsWithServices:@[BATTERY_SERVICE]];
+}
+
+- (void)keyboardClicked:(NSMenuItem *)sender {
+    [self selectKeyboard:sender.representedObject];
+}
+
+- (void)selectKeyboard:(CBPeripheral *)keyboard {
+    if (self.keyboard && ![self.keyboard.identifier isEqual:keyboard.identifier]) {
+        [self.bluetoothManager cancelPeripheralConnection:self.keyboard];
+    }
+    [self forgetReadings];
+    self.keyboard = keyboard;
+    keyboard.delegate = self;
+    [[NSUserDefaults standardUserDefaults] setObject:keyboard.identifier.UUIDString forKey:LAST_KEYBOARD_KEY];
+    os_log(OS_LOG_DEFAULT, "Selected keyboard %{public}@", keyboard.name);
+    // The Mac is already connected, but each app needs its own connection to read values.
+    // This request does not time out, so it also covers a keyboard that is asleep.
+    [self.bluetoothManager connectPeripheral:keyboard options:nil];
+}
+
+- (void)selectKeyboardAutomatically {
+    NSString *saved = [[NSUserDefaults standardUserDefaults] stringForKey:LAST_KEYBOARD_KEY];
+    NSUUID *identifier = saved ? [[NSUUID alloc] initWithUUIDString:saved] : nil;
+    if (identifier) {
+        CBPeripheral *known = [self.bluetoothManager retrievePeripheralsWithIdentifiers:@[identifier]].firstObject;
+        if (known) {
+            [self selectKeyboard:known];
+            return;
+        }
+    }
+    NSArray<CBPeripheral *> *connected = [self connectedKeyboards];
+    if (connected.count == 1) [self selectKeyboard:connected.firstObject];
+}
+
+#pragma mark - Reading
+
+- (void)refresh {
+    if (self.bluetoothManager.state != CBManagerStatePoweredOn) return;
+    if (!self.keyboard) {
+        [self selectKeyboardAutomatically];
+    } else if (self.keyboard.state == CBPeripheralStateDisconnected) {
+        [self.bluetoothManager connectPeripheral:self.keyboard options:nil];
+    } else if (self.keyboard.state == CBPeripheralStateConnected) {
+        if (self.leftLevel && self.rightLevel) {
+            [self.keyboard readValueForCharacteristic:self.leftLevel];
+            [self.keyboard readValueForCharacteristic:self.rightLevel];
+        } else {
+            [self.keyboard discoverServices:@[BATTERY_SERVICE]];
+        }
+    }
 }
 
 - (void)centralManagerDidUpdateState:(CBCentralManager *)central {
+    os_log(OS_LOG_DEFAULT, "Bluetooth state %{public}ld", (long)central.state);
     if (central.state == CBManagerStatePoweredOn) {
-        [self refreshAvailablePeripherals];
-    }
-    else {
-        // In any other Bluetooth state, just clear our saved BT peripheral as it's irrelevant
-        self.selectedKeyboardPeripheral = nil;
+        [self selectKeyboardAutomatically];
+    } else {
+        self.keyboard = nil;
+        [self forgetReadings];
     }
 }
 
 - (void)centralManager:(CBCentralManager *)central didConnectPeripheral:(CBPeripheral *)peripheral {
-    NSLog(@"Connected to peripheral: %@", peripheral.name);
-    // Now that we're connected to the keyboard we'll be able to read its battery levels
-    // Invoke main refresh task, which will kick this off.
-    [self.updateTimer fire];
+    if (peripheral != self.keyboard) return;
+    [self forgetReadings];
+    [self refresh];
+}
+
+- (void)centralManager:(CBCentralManager *)central didDisconnectPeripheral:(CBPeripheral *)peripheral error:(NSError *)error {
+    if (peripheral != self.keyboard) return;
+    os_log(OS_LOG_DEFAULT, "Keyboard disconnected");
+    [self forgetReadings];
+    [central connectPeripheral:peripheral options:nil];
+}
+
+- (void)peripheral:(CBPeripheral *)peripheral didModifyServices:(NSArray<CBService *> *)invalidatedServices {
+    [self forgetReadings];
+    [self refresh];
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral didDiscoverServices:(NSError *)error {
+    if (error) os_log_error(OS_LOG_DEFAULT, "Finding services failed: %{public}@", error);
     for (CBService *service in peripheral.services) {
-        if ([service.UUID isEqual:[CBUUID UUIDWithString:BT_BATTERY_SERVICE_UUID]]) {
-            [peripheral discoverCharacteristics:@[[CBUUID UUIDWithString:BT_BATTERY_LEVEL_CHARACTERISTIC]] forService:service];
+        if ([service.UUID isEqual:BATTERY_SERVICE]) {
+            [peripheral discoverCharacteristics:@[BATTERY_LEVEL] forService:service];
         }
     }
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral didDiscoverCharacteristicsForService:(CBService *)service error:(NSError *)error {
-    if ([service.UUID isEqual:[CBUUID UUIDWithString:BT_BATTERY_SERVICE_UUID]]) {
-        for (CBCharacteristic *characteristic in service.characteristics) {
-            if ([characteristic.UUID isEqual:[CBUUID UUIDWithString:BT_BATTERY_LEVEL_CHARACTERISTIC]]) {
-                [peripheral readValueForCharacteristic:characteristic];
-            }
-        }
+    if (error) os_log_error(OS_LOG_DEFAULT, "Finding battery levels failed: %{public}@", error);
+    for (CBCharacteristic *level in service.characteristics) {
+        if ([level.UUID isEqual:BATTERY_LEVEL]) [peripheral discoverDescriptorsForCharacteristic:level];
     }
 }
 
-- (void)peripheral:(CBPeripheral *)peripheral didUpdateValueForCharacteristic:(CBCharacteristic *)characteristic error:(NSError *)error {
-    if ([characteristic.UUID isEqual:[CBUUID UUIDWithString:BT_BATTERY_LEVEL_CHARACTERISTIC]]) {
-        uint8_t batteryLevel = 0;
-        [characteristic.value getBytes:&batteryLevel length:sizeof(batteryLevel)];
-
-        NSString* keyboardHalfName = self.isNextUpdateForRightHalf ? @"right" : @"left";
-        NSLog(@"Retrieved battery level for %@ half of keyboard peripheral \"%@\": %d%%", keyboardHalfName, peripheral.name, batteryLevel);
-        
-        // Update our modelling of the keyboard state
-        if (self.isNextUpdateForRightHalf) {
-            self.rightKeyboardBatteryPercent = batteryLevel;
-        }
-        else {
-            self.leftKeyboardBatteryPercent = batteryLevel;
-        }
-        
-        // Update the UI
-        [self updateMenuButtonText];
-        
-        // Flip our flip-flop so we're ready for the next callback invocation
-        self.isNextUpdateForRightHalf = !self.isNextUpdateForRightHalf;
+- (void)peripheral:(CBPeripheral *)peripheral didDiscoverDescriptorsForCharacteristic:(CBCharacteristic *)level error:(NSError *)error {
+    if (error) {
+        // Without descriptors the half is unknown. Show no reading rather than guess.
+        os_log_error(OS_LOG_DEFAULT, "Finding descriptors failed: %{public}@", error);
+        return;
     }
+    for (CBDescriptor *descriptor in level.descriptors) {
+        if ([descriptor.UUID isEqual:USER_DESCRIPTION]) {
+            [peripheral readValueForDescriptor:descriptor];
+            return;
+        }
+    }
+    os_log(OS_LOG_DEFAULT, "Right half: level with no description");
+    self.rightLevel = level;
+    [self startReading:level from:peripheral];
+}
+
+- (void)peripheral:(CBPeripheral *)peripheral didUpdateValueForDescriptor:(CBDescriptor *)descriptor error:(NSError *)error {
+    NSString *text = [descriptor.value isKindOfClass:[NSString class]] ? descriptor.value : nil;
+    if (error || ![text hasPrefix:@"Peripheral 0"]) {
+        os_log_error(OS_LOG_DEFAULT, "Unexpected description %{public}@ %{public}@", descriptor.value, error);
+        return;
+    }
+    os_log(OS_LOG_DEFAULT, "Left half: level described as %{public}@", text);
+    self.leftLevel = descriptor.characteristic;
+    [self startReading:self.leftLevel from:peripheral];
+}
+
+- (void)startReading:(CBCharacteristic *)level from:(CBPeripheral *)peripheral {
+    [peripheral readValueForCharacteristic:level];
+    [peripheral setNotifyValue:YES forCharacteristic:level];
+}
+
+- (void)peripheral:(CBPeripheral *)peripheral didUpdateValueForCharacteristic:(CBCharacteristic *)level error:(NSError *)error {
+    if (error || level.value.length < 1) {
+        os_log_error(OS_LOG_DEFAULT, "Reading a level failed: %{public}@", error);
+        return;
+    }
+    int percent = ((const uint8_t *)level.value.bytes)[0];
+    if (level == self.leftLevel) {
+        self.leftPercent = percent;
+    } else if (level == self.rightLevel) {
+        self.rightPercent = percent;
+    } else {
+        return;
+    }
+    os_log(OS_LOG_DEFAULT, "%{public}s battery %{public}d%%", level == self.leftLevel ? "Left" : "Right", percent);
+    self.lastReading = [NSDate date];
+    [self updateTitle];
 }
 
 @end

@@ -1,3 +1,24 @@
+## Mighty Mitts LR
+
+A fork of [codyd51/Mighty-Mitts](https://github.com/codyd51/Mighty-Mitts) that labels the two halves.
+The original assumes the readings always arrive left half first. This version reads the description ZMK
+attaches to the peripheral half's level ("Peripheral 0") and shows `L 91%  R 100%`.
+
+It assumes the left half is the peripheral and the right half is the central, as on a Charybdis with the
+trackball on the right. If yours is the other way round, swap `leftLevel` and `rightLevel` in `AppDelegate.m`.
+`--` means there is no reading: the half is asleep, off or disconnected.
+
+Build it with Apple's command line tools (`xcode-select --install`), then copy the app to Applications:
+
+```sh
+./build.sh
+ditto "build/Mighty Mitts LR.app" "/Applications/Mighty Mitts LR.app"
+```
+
+macOS asks for Bluetooth permission on first launch, and again after a rebuild that changes the app.
+
+The rest of this README is from the original project.
+
 ## Mighty Mitts
 
 macOS uses the BLE Battery Service, and specifically the Battery Level characteristic, to display the battery level of BLE accessories like wireless keyboards. 
@@ -21,7 +42,7 @@ Mighty Mitts is a small app that lives in the menu bar and shows the battery sta
 
 ### Running
 
-Download, unzip, and double-click the [prebuilt release](https://github.com/codyd51/Mighty-Mitts/releases/tag/v1.0). 
+For the original app, download, unzip, and double-click the [prebuilt release](https://github.com/codyd51/Mighty-Mitts/releases/tag/v1.0). 
 
 Alternatively, open the project in Xcode, build, and run. 
 

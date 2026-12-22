@@ -8,12 +8,13 @@
 #import <Cocoa/Cocoa.h>
 #import "AppDelegate.h"
 
-int main(int argc, const char * argv[]) {
+int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        // Manually spin up and attach our app delegate
-        [[NSApplication sharedApplication] setDelegate:[[AppDelegate alloc] init]];
-        // And kick off the event loop
+        // NSApplication does not retain its delegate, so keep a reference for the life of the app
+        static AppDelegate *delegate;
+        delegate = [[AppDelegate alloc] init];
+        [NSApplication sharedApplication].delegate = delegate;
         [NSApp run];
     }
-    return NSApplicationMain(argc, argv);
+    return 0;
 }
