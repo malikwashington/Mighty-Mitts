@@ -17,7 +17,7 @@ cat > "$app/Contents/Info.plist" <<P
 <key>CFBundleIdentifier</key><string>local.mighty-mitts-lr</string>
 <key>CFBundleName</key><string>Mighty Mitts LR</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>2.2</string>
+<key>CFBundleShortVersionString</key><string>2.3</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>14.2</string>
 <key>LSUIElement</key><true/>

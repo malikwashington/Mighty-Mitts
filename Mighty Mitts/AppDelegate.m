@@ -21,7 +21,17 @@
 #define RIGHT_LAST_SEEN_KEY @"RightLastSeen"
 #define NOTIFY_KEY @"NotifyOnDisconnect"
 #define DROP_NOTIFICATION @"disconnected"
+#define NOTIFY_LOW_KEY @"NotifyOnLowBattery"
+// The lowest threshold already warned about, so each one alerts once per discharge
+#define LEFT_WARNED_KEY @"LeftWarnedAt"
+#define RIGHT_WARNED_KEY @"RightWarnedAt"
 #define UNKNOWN_LEVEL (-1)
+
+#define MEDIUM_PERCENT 40
+#define LOW_PERCENT 20
+#define VERY_LOW_PERCENT 10
+// Readings wobble by a few percent, so a half has to climb well clear before it can warn again
+#define RECHARGED_PERCENT 30
 
 // How long a half has to stay away before it is worth an alert, and how long after the Mac wakes
 // to ignore drops, since sleeping cuts the connection too.
@@ -59,9 +69,9 @@ typedef NS_ENUM(NSInteger, HalfState) { HalfUnknown, HalfConnected, HalfGone };
     self.menuIcon.menu.delegate = self;
     [self forgetReadings];
 
-    [[NSUserDefaults standardUserDefaults] registerDefaults:@{NOTIFY_KEY: @YES}];
+    [[NSUserDefaults standardUserDefaults] registerDefaults:@{NOTIFY_KEY: @YES, NOTIFY_LOW_KEY: @YES}];
     [UNUserNotificationCenter currentNotificationCenter].delegate = self;
-    if ([self notifyEnabled]) [self askToNotify];
+    if ([self notifyEnabled] || [self notifyLowEnabled]) [self askToNotify];
     NSNotificationCenter *workspace = [NSWorkspace sharedWorkspace].notificationCenter;
     [workspace addObserver:self selector:@selector(macWillSleep) name:NSWorkspaceWillSleepNotification object:nil];
     [workspace addObserver:self selector:@selector(macDidWake) name:NSWorkspaceDidWakeNotification object:nil];
@@ -84,9 +94,22 @@ typedef NS_ENUM(NSInteger, HalfState) { HalfUnknown, HalfConnected, HalfGone };
 }
 
 - (void)updateTitle {
-    self.menuIcon.button.title = [NSString stringWithFormat:@"L %@  R %@",
-                                  [self shortTextForPercent:self.leftPercent],
-                                  [self shortTextForPercent:self.rightPercent]];
+    NSString *left = [self shortTextForPercent:self.leftPercent], *right = [self shortTextForPercent:self.rightPercent];
+    NSDictionary *plain = @{NSFontAttributeName: [NSFont menuBarFontOfSize:0], NSForegroundColorAttributeName: NSColor.labelColor};
+    NSMutableAttributedString *title = [[NSMutableAttributedString alloc]
+        initWithString:[NSString stringWithFormat:@"L %@  R %@", left, right] attributes:plain];
+    [title addAttribute:NSForegroundColorAttributeName value:[self colorForPercent:self.leftPercent]
+                  range:NSMakeRange(2, left.length)];
+    [title addAttribute:NSForegroundColorAttributeName value:[self colorForPercent:self.rightPercent]
+                  range:NSMakeRange(title.length - right.length, right.length)];
+    self.menuIcon.button.attributedTitle = title;
+}
+
+- (NSColor *)colorForPercent:(int)percent {
+    if (percent <= 0) return NSColor.labelColor;
+    if (percent <= LOW_PERCENT) return NSColor.systemRedColor;
+    if (percent <= MEDIUM_PERCENT) return NSColor.systemOrangeColor;
+    return NSColor.systemGreenColor;
 }
 
 - (void)forgetReadings {
@@ -153,7 +176,11 @@ typedef NS_ENUM(NSInteger, HalfState) { HalfUnknown, HalfConnected, HalfGone };
                                          action:@selector(toggleNotify) keyEquivalent:@""];
     notify.target = self;
     notify.state = [self notifyEnabled] ? NSControlStateValueOn : NSControlStateValueOff;
-    if ([self notifyEnabled] && self.notificationsBlocked) {
+    NSMenuItem *notifyLow = [menu addItemWithTitle:@"Notify When a Battery Is Low"
+                                            action:@selector(toggleNotifyLow) keyEquivalent:@""];
+    notifyLow.target = self;
+    notifyLow.state = [self notifyLowEnabled] ? NSControlStateValueOn : NSControlStateValueOff;
+    if (([self notifyEnabled] || [self notifyLowEnabled]) && self.notificationsBlocked) {
         [self addInfo:@"Allow it in System Settings > Notifications" toMenu:menu];
     }
     [menu addItemWithTitle:@"Refresh Now" action:@selector(refresh) keyEquivalent:@"r"].target = self;
@@ -197,7 +224,7 @@ typedef NS_ENUM(NSInteger, HalfState) { HalfUnknown, HalfConnected, HalfGone };
 
     if (left == HalfConnected && right == HalfConnected) {
         [self cancelDropAlert];
-        [self withdrawNotification];
+        [self withdrawNotification:DROP_NOTIFICATION];
     } else if (dropped && !self.macAsleep && !self.dropTimer) {
         __weak AppDelegate *weakSelf = self;
         self.dropTimer = [NSTimer timerWithTimeInterval:DROP_GRACE_SECONDS repeats:NO block:^(NSTimer *timer) {
@@ -246,6 +273,35 @@ typedef NS_ENUM(NSInteger, HalfState) { HalfUnknown, HalfConnected, HalfGone };
     if (enabled) [self askToNotify];
 }
 
+- (BOOL)notifyLowEnabled {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:NOTIFY_LOW_KEY];
+}
+
+- (void)toggleNotifyLow {
+    BOOL enabled = ![self notifyLowEnabled];
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:NOTIFY_LOW_KEY];
+    if (enabled) [self askToNotify];
+}
+
+- (void)checkBattery:(int)percent ofHalf:(NSString *)name warnedKey:(NSString *)key {
+    if (percent <= 0) return;
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSString *identifier = [@"low-" stringByAppendingString:name];
+    if (percent >= RECHARGED_PERCENT) {
+        if (![defaults objectForKey:key]) return;
+        [defaults removeObjectForKey:key];
+        [self withdrawNotification:identifier];
+        return;
+    }
+    if (percent > LOW_PERCENT || ![self notifyLowEnabled]) return;
+    NSInteger threshold = percent <= VERY_LOW_PERCENT ? VERY_LOW_PERCENT : LOW_PERCENT;
+    NSInteger warned = [defaults integerForKey:key]; // 0 when it hasn't warned
+    if (warned && warned <= threshold) return;
+    [defaults setInteger:threshold forKey:key];
+    [self notifyTitle:[NSString stringWithFormat:@"%@ half at %d%%", name, percent]
+                 body:threshold == VERY_LOW_PERCENT ? @"Charge it now." : @"Charge it soon." identifier:identifier];
+}
+
 - (void)askToNotify {
     [[UNUserNotificationCenter currentNotificationCenter]
         requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionSound
@@ -260,25 +316,27 @@ typedef NS_ENUM(NSInteger, HalfState) { HalfUnknown, HalfConnected, HalfGone };
     if (![self notifyEnabled]) return;
     if ([self rightState] == HalfGone) {
         [self notifyTitle:@"Keyboard disconnected"
-                     body:@"The right half may be asleep, switched off or out of range. The left half connects through it."];
+                     body:@"The right half may be asleep, switched off or out of range. The left half connects through it."
+               identifier:DROP_NOTIFICATION];
     } else if ([self leftState] == HalfGone) {
-        [self notifyTitle:@"Left half disconnected" body:@"It may be asleep, switched off or out of range."];
+        [self notifyTitle:@"Left half disconnected" body:@"It may be asleep, switched off or out of range."
+               identifier:DROP_NOTIFICATION];
     }
 }
 
-- (void)notifyTitle:(NSString *)title body:(NSString *)body {
+- (void)notifyTitle:(NSString *)title body:(NSString *)body identifier:(NSString *)identifier {
     UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
     content.title = title;
     content.body = body;
     content.sound = [UNNotificationSound defaultSound];
-    UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:DROP_NOTIFICATION content:content trigger:nil];
+    UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:identifier content:content trigger:nil];
     [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:request withCompletionHandler:^(NSError *error) {
         os_log(OS_LOG_DEFAULT, "Notified: %{public}@ %{public}@", title, error);
     }];
 }
 
-- (void)withdrawNotification {
-    [[UNUserNotificationCenter currentNotificationCenter] removeDeliveredNotificationsWithIdentifiers:@[DROP_NOTIFICATION]];
+- (void)withdrawNotification:(NSString *)identifier {
+    [[UNUserNotificationCenter currentNotificationCenter] removeDeliveredNotificationsWithIdentifiers:@[identifier]];
 }
 
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center
@@ -308,6 +366,8 @@ typedef NS_ENUM(NSInteger, HalfState) { HalfUnknown, HalfConnected, HalfGone };
     if (![[defaults stringForKey:LAST_KEYBOARD_KEY] isEqual:keyboard.identifier.UUIDString]) {
         [defaults removeObjectForKey:LEFT_LAST_SEEN_KEY];
         [defaults removeObjectForKey:RIGHT_LAST_SEEN_KEY];
+        [defaults removeObjectForKey:LEFT_WARNED_KEY];
+        [defaults removeObjectForKey:RIGHT_WARNED_KEY];
     }
     self.keyboard = keyboard;
     keyboard.delegate = self;
@@ -438,8 +498,10 @@ typedef NS_ENUM(NSInteger, HalfState) { HalfUnknown, HalfConnected, HalfGone };
     int percent = ((const uint8_t *)level.value.bytes)[0];
     if (level == self.leftLevel) {
         self.leftPercent = percent;
+        [self checkBattery:percent ofHalf:@"Left" warnedKey:LEFT_WARNED_KEY];
     } else if (level == self.rightLevel) {
         self.rightPercent = percent;
+        [self checkBattery:percent ofHalf:@"Right" warnedKey:RIGHT_WARNED_KEY];
     } else {
         return;
     }

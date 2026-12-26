@@ -8,6 +8,9 @@ It assumes the left half is the peripheral and the right half is the central, as
 trackball on the right. If yours is the other way round, swap `leftLevel` and `rightLevel` in `AppDelegate.m`.
 `--` means there is no reading: the half is asleep, off or disconnected.
 
+Percentages are green above 40, orange from 21 to 40 and red at 20 or below. A notification goes out when a half
+reaches 20%, and again at 10%; turn that off with "Notify When a Battery Is Low".
+
 The menu shows whether each half is connected and, if not, when it was last seen. It can also send a
 notification when a half has been gone for 30 seconds; turn that off with "Notify When a Half Disconnects".
 A half that falls asleep looks the same as one that is switched off or out of range. The left half is only
