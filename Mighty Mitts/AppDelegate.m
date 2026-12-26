@@ -27,6 +27,7 @@
 #define RIGHT_WARNED_KEY @"RightWarnedAt"
 #define UNKNOWN_LEVEL (-1)
 
+#define GOOD_PERCENT 70
 #define MEDIUM_PERCENT 40
 #define LOW_PERCENT 20
 #define VERY_LOW_PERCENT 10
@@ -109,6 +110,7 @@ typedef NS_ENUM(NSInteger, HalfState) { HalfUnknown, HalfConnected, HalfGone };
     if (percent <= 0) return NSColor.labelColor;
     if (percent <= LOW_PERCENT) return NSColor.systemRedColor;
     if (percent <= MEDIUM_PERCENT) return NSColor.systemOrangeColor;
+    if (percent <= GOOD_PERCENT) return NSColor.systemYellowColor;
     return NSColor.systemGreenColor;
 }
 
@@ -143,6 +145,7 @@ typedef NS_ENUM(NSInteger, HalfState) { HalfUnknown, HalfConnected, HalfGone };
 
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     [menu removeAllItems];
+    [self checkNotificationsAllowed];
 
     if (self.bluetoothManager.state == CBManagerStateUnauthorized) {
         [self addInfo:@"Allow Bluetooth in System Settings > Privacy & Security" toMenu:menu];
@@ -308,6 +311,15 @@ typedef NS_ENUM(NSInteger, HalfState) { HalfUnknown, HalfConnected, HalfGone };
                       completionHandler:^(BOOL granted, NSError *error) {
         os_log(OS_LOG_DEFAULT, "Notifications allowed: %{public}d %{public}@", granted, error);
         dispatch_async(dispatch_get_main_queue(), ^{ self.notificationsBlocked = !granted; });
+    }];
+}
+
+// The answer arrives too late for the menu being opened, so a change in System Settings shows the next time
+- (void)checkNotificationsAllowed {
+    [[UNUserNotificationCenter currentNotificationCenter]
+        getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+        BOOL blocked = settings.authorizationStatus == UNAuthorizationStatusDenied;
+        dispatch_async(dispatch_get_main_queue(), ^{ self.notificationsBlocked = blocked; });
     }];
 }
 
