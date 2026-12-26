@@ -8,6 +8,7 @@
 
 #import "AppDelegate.h"
 #import <CoreBluetooth/CoreBluetooth.h>
+#import <UserNotifications/UserNotifications.h>
 #import <os/log.h>
 
 #define BATTERY_SERVICE [CBUUID UUIDWithString:@"180F"]
@@ -16,9 +17,21 @@
 
 #define POLL_INTERVAL_SECONDS 60
 #define LAST_KEYBOARD_KEY @"LastKeyboardIdentifier"
+#define LEFT_LAST_SEEN_KEY @"LeftLastSeen"
+#define RIGHT_LAST_SEEN_KEY @"RightLastSeen"
+#define NOTIFY_KEY @"NotifyOnDisconnect"
+#define DROP_NOTIFICATION @"disconnected"
 #define UNKNOWN_LEVEL (-1)
 
-@interface AppDelegate () <CBCentralManagerDelegate, CBPeripheralDelegate, NSMenuDelegate>
+// How long a half has to stay away before it is worth an alert, and how long after the Mac wakes
+// to ignore drops, since sleeping cuts the connection too.
+#ifndef DROP_GRACE_SECONDS
+#define DROP_GRACE_SECONDS 30
+#endif
+
+typedef NS_ENUM(NSInteger, HalfState) { HalfUnknown, HalfConnected, HalfGone };
+
+@interface AppDelegate () <CBCentralManagerDelegate, CBPeripheralDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate>
 @property (nonatomic, strong) NSStatusItem *menuIcon;
 @property (nonatomic, strong) NSTimer *updateTimer;
 @property (nonatomic, strong) CBCentralManager *bluetoothManager;
@@ -30,6 +43,12 @@
 @property int leftPercent;
 @property int rightPercent;
 @property (nonatomic, strong) NSDate *lastReading;
+@property BOOL leftWasConnected;
+@property BOOL rightWasConnected;
+@property (nonatomic, strong) NSTimer *dropTimer;
+@property (nonatomic, strong) NSTimer *wakeTimer;
+@property BOOL macAsleep;
+@property BOOL notificationsBlocked;
 @end
 
 @implementation AppDelegate
@@ -39,6 +58,13 @@
     self.menuIcon.menu = [[NSMenu alloc] init];
     self.menuIcon.menu.delegate = self;
     [self forgetReadings];
+
+    [[NSUserDefaults standardUserDefaults] registerDefaults:@{NOTIFY_KEY: @YES}];
+    [UNUserNotificationCenter currentNotificationCenter].delegate = self;
+    if ([self notifyEnabled]) [self askToNotify];
+    NSNotificationCenter *workspace = [NSWorkspace sharedWorkspace].notificationCenter;
+    [workspace addObserver:self selector:@selector(macWillSleep) name:NSWorkspaceWillSleepNotification object:nil];
+    [workspace addObserver:self selector:@selector(macDidWake) name:NSWorkspaceDidWakeNotification object:nil];
 
     self.bluetoothManager = [[CBCentralManager alloc] initWithDelegate:self queue:nil];
 
@@ -72,10 +98,20 @@
     [self updateTitle];
 }
 
-- (NSString *)describeHalf:(NSString *)name percent:(int)percent {
-    if (percent == UNKNOWN_LEVEL) return [NSString stringWithFormat:@"%@: no reading yet", name];
-    if (percent == 0) return [NSString stringWithFormat:@"%@: asleep, off or disconnected", name];
-    return [NSString stringWithFormat:@"%@: %d%%", name, percent];
+- (NSString *)describeHalf:(NSString *)name state:(HalfState)state percent:(int)percent lastSeen:(NSDate *)lastSeen {
+    if (state == HalfUnknown) return [NSString stringWithFormat:@"%@: Checking", name];
+    if (state == HalfConnected) {
+        if (percent <= 0) return [NSString stringWithFormat:@"%@: Connected", name];
+        return [NSString stringWithFormat:@"%@: Connected, %d%%", name, percent];
+    }
+    if (!lastSeen) return [NSString stringWithFormat:@"%@: Not connected", name];
+    return [NSString stringWithFormat:@"%@: Not connected, last seen %@", name, [self describeAge:lastSeen]];
+}
+
+- (NSString *)describeAge:(NSDate *)date {
+    if (-date.timeIntervalSinceNow < 60) return @"just now";
+    NSRelativeDateTimeFormatter *formatter = [[NSRelativeDateTimeFormatter alloc] init];
+    return [formatter localizedStringForDate:date relativeToDate:[NSDate date]];
 }
 
 - (void)addInfo:(NSString *)text toMenu:(NSMenu *)menu {
@@ -89,11 +125,13 @@
         [self addInfo:@"Allow Bluetooth in System Settings > Privacy & Security" toMenu:menu];
     } else if (self.bluetoothManager.state != CBManagerStatePoweredOn) {
         [self addInfo:@"Bluetooth is off" toMenu:menu];
-    } else if (self.keyboard && self.keyboard.state != CBPeripheralStateConnected) {
-        [self addInfo:@"Waiting for the keyboard" toMenu:menu];
+    } else if (!self.keyboard) {
+        [self addInfo:@"No keyboard chosen" toMenu:menu];
     } else {
-        [self addInfo:[self describeHalf:@"Left" percent:self.leftPercent] toMenu:menu];
-        [self addInfo:[self describeHalf:@"Right" percent:self.rightPercent] toMenu:menu];
+        [self addInfo:[self describeHalf:@"Left" state:[self leftState] percent:self.leftPercent
+                                lastSeen:[self lastSeen:LEFT_LAST_SEEN_KEY]] toMenu:menu];
+        [self addInfo:[self describeHalf:@"Right" state:[self rightState] percent:self.rightPercent
+                                lastSeen:[self lastSeen:RIGHT_LAST_SEEN_KEY]] toMenu:menu];
         if (self.lastReading) {
             NSString *time = [NSDateFormatter localizedStringFromDate:self.lastReading
                                                             dateStyle:NSDateFormatterNoStyle
@@ -111,8 +149,142 @@
         item.state = [candidate.identifier isEqual:self.keyboard.identifier] ? NSControlStateValueOn : NSControlStateValueOff;
     }
     [menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *notify = [menu addItemWithTitle:@"Notify When a Half Disconnects"
+                                         action:@selector(toggleNotify) keyEquivalent:@""];
+    notify.target = self;
+    notify.state = [self notifyEnabled] ? NSControlStateValueOn : NSControlStateValueOff;
+    if ([self notifyEnabled] && self.notificationsBlocked) {
+        [self addInfo:@"Allow it in System Settings > Notifications" toMenu:menu];
+    }
     [menu addItemWithTitle:@"Refresh Now" action:@selector(refresh) keyEquivalent:@"r"].target = self;
     [menu addItemWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"].target = NSApp;
+}
+
+#pragma mark - Connected halves
+
+- (BOOL)keyboardConnected {
+    return self.keyboard.state == CBPeripheralStateConnected;
+}
+
+- (HalfState)rightState {
+    return [self keyboardConnected] ? HalfConnected : HalfGone;
+}
+
+- (HalfState)leftState {
+    // The left half is only visible through the right one
+    if (![self keyboardConnected]) return HalfGone;
+    if (self.leftPercent == UNKNOWN_LEVEL) return HalfUnknown;
+    return self.leftPercent > 0 ? HalfConnected : HalfGone;
+}
+
+- (NSDate *)lastSeen:(NSString *)key {
+    return [[NSUserDefaults standardUserDefaults] objectForKey:key];
+}
+
+- (void)markSeen:(NSString *)key {
+    [[NSUserDefaults standardUserDefaults] setObject:[NSDate date] forKey:key];
+}
+
+// Call after anything that can change which halves are connected
+- (void)updateHalves {
+    HalfState left = [self leftState], right = [self rightState];
+    BOOL dropped = (left == HalfGone && self.leftWasConnected) || (right == HalfGone && self.rightWasConnected);
+    // A half that has just gone was here until now, so that counts as seen too
+    if (left == HalfConnected || (left == HalfGone && self.leftWasConnected)) [self markSeen:LEFT_LAST_SEEN_KEY];
+    if (right == HalfConnected || (right == HalfGone && self.rightWasConnected)) [self markSeen:RIGHT_LAST_SEEN_KEY];
+    if (left != HalfUnknown) self.leftWasConnected = left == HalfConnected;
+    self.rightWasConnected = right == HalfConnected;
+
+    if (left == HalfConnected && right == HalfConnected) {
+        [self cancelDropAlert];
+        [self withdrawNotification];
+    } else if (dropped && !self.macAsleep && !self.dropTimer) {
+        __weak AppDelegate *weakSelf = self;
+        self.dropTimer = [NSTimer timerWithTimeInterval:DROP_GRACE_SECONDS repeats:NO block:^(NSTimer *timer) {
+            [weakSelf dropTimerFired];
+        }];
+        [[NSRunLoop mainRunLoop] addTimer:self.dropTimer forMode:NSRunLoopCommonModes];
+    }
+}
+
+- (void)cancelDropAlert {
+    [self.dropTimer invalidate];
+    self.dropTimer = nil;
+}
+
+// The connection ended for a reason that says nothing about the keyboard
+- (void)forgetHalves {
+    [self cancelDropAlert];
+    self.leftWasConnected = NO;
+    self.rightWasConnected = NO;
+}
+
+- (void)macWillSleep {
+    self.macAsleep = YES;
+    [self.wakeTimer invalidate];
+    [self cancelDropAlert];
+}
+
+- (void)macDidWake {
+    __weak AppDelegate *weakSelf = self;
+    [self.wakeTimer invalidate];
+    self.wakeTimer = [NSTimer timerWithTimeInterval:DROP_GRACE_SECONDS repeats:NO block:^(NSTimer *timer) {
+        weakSelf.macAsleep = NO;
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:self.wakeTimer forMode:NSRunLoopCommonModes];
+}
+
+#pragma mark - Notifications
+
+- (BOOL)notifyEnabled {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:NOTIFY_KEY];
+}
+
+- (void)toggleNotify {
+    BOOL enabled = ![self notifyEnabled];
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:NOTIFY_KEY];
+    if (enabled) [self askToNotify];
+}
+
+- (void)askToNotify {
+    [[UNUserNotificationCenter currentNotificationCenter]
+        requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionSound
+                      completionHandler:^(BOOL granted, NSError *error) {
+        os_log(OS_LOG_DEFAULT, "Notifications allowed: %{public}d %{public}@", granted, error);
+        dispatch_async(dispatch_get_main_queue(), ^{ self.notificationsBlocked = !granted; });
+    }];
+}
+
+- (void)dropTimerFired {
+    self.dropTimer = nil;
+    if (![self notifyEnabled]) return;
+    if ([self rightState] == HalfGone) {
+        [self notifyTitle:@"Keyboard disconnected"
+                     body:@"The right half may be asleep, switched off or out of range. The left half connects through it."];
+    } else if ([self leftState] == HalfGone) {
+        [self notifyTitle:@"Left half disconnected" body:@"It may be asleep, switched off or out of range."];
+    }
+}
+
+- (void)notifyTitle:(NSString *)title body:(NSString *)body {
+    UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
+    content.title = title;
+    content.body = body;
+    content.sound = [UNNotificationSound defaultSound];
+    UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:DROP_NOTIFICATION content:content trigger:nil];
+    [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:request withCompletionHandler:^(NSError *error) {
+        os_log(OS_LOG_DEFAULT, "Notified: %{public}@ %{public}@", title, error);
+    }];
+}
+
+- (void)withdrawNotification {
+    [[UNUserNotificationCenter currentNotificationCenter] removeDeliveredNotificationsWithIdentifiers:@[DROP_NOTIFICATION]];
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+       willPresentNotification:(UNNotification *)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completionHandler {
+    completionHandler(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionSound);
 }
 
 #pragma mark - Choosing a keyboard
@@ -131,9 +303,15 @@
         [self.bluetoothManager cancelPeripheralConnection:self.keyboard];
     }
     [self forgetReadings];
+    [self forgetHalves];
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if (![[defaults stringForKey:LAST_KEYBOARD_KEY] isEqual:keyboard.identifier.UUIDString]) {
+        [defaults removeObjectForKey:LEFT_LAST_SEEN_KEY];
+        [defaults removeObjectForKey:RIGHT_LAST_SEEN_KEY];
+    }
     self.keyboard = keyboard;
     keyboard.delegate = self;
-    [[NSUserDefaults standardUserDefaults] setObject:keyboard.identifier.UUIDString forKey:LAST_KEYBOARD_KEY];
+    [defaults setObject:keyboard.identifier.UUIDString forKey:LAST_KEYBOARD_KEY];
     os_log(OS_LOG_DEFAULT, "Selected keyboard %{public}@", keyboard.name);
     // The Mac is already connected, but each app needs its own connection to read values.
     // This request does not time out, so it also covers a keyboard that is asleep.
@@ -179,12 +357,14 @@
     } else {
         self.keyboard = nil;
         [self forgetReadings];
+        [self forgetHalves];
     }
 }
 
 - (void)centralManager:(CBCentralManager *)central didConnectPeripheral:(CBPeripheral *)peripheral {
     if (peripheral != self.keyboard) return;
     [self forgetReadings];
+    [self updateHalves];
     [self refresh];
 }
 
@@ -192,6 +372,7 @@
     if (peripheral != self.keyboard) return;
     os_log(OS_LOG_DEFAULT, "Keyboard disconnected");
     [self forgetReadings];
+    [self updateHalves];
     [central connectPeripheral:peripheral options:nil];
 }
 
@@ -265,6 +446,7 @@
     os_log(OS_LOG_DEFAULT, "%{public}s battery %{public}d%%", level == self.leftLevel ? "Left" : "Right", percent);
     self.lastReading = [NSDate date];
     [self updateTitle];
+    [self updateHalves];
 }
 
 @end

@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")"
 app="build/Mighty Mitts LR.app"
 # Stamped into the app so an installer can tell whether it is current. Only commits that change the
-# app count: macOS asks for Bluetooth permission again after every rebuild.
+# app count: macOS may ask for Bluetooth permission again after a rebuild.
 source="$(git log -1 --format=%H -- "Mighty Mitts" build.sh)"
 git diff --quiet HEAD -- "Mighty Mitts" build.sh || source="$source-modified"
 rm -rf "$app"
@@ -17,7 +17,7 @@ cat > "$app/Contents/Info.plist" <<P
 <key>CFBundleIdentifier</key><string>local.mighty-mitts-lr</string>
 <key>CFBundleName</key><string>Mighty Mitts LR</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>2.1</string>
+<key>CFBundleShortVersionString</key><string>2.2</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>14.2</string>
 <key>LSUIElement</key><true/>
@@ -26,7 +26,7 @@ cat > "$app/Contents/Info.plist" <<P
 </dict></plist>
 P
 clang -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Werror -O2 -mmacosx-version-min=14.2 \
-  -framework Cocoa -framework CoreBluetooth \
+  -framework Cocoa -framework CoreBluetooth -framework UserNotifications \
   "Mighty Mitts/main.m" "Mighty Mitts/AppDelegate.m" -o "$app/Contents/MacOS/Mighty Mitts LR"
 codesign --force --sign - --options runtime --entitlements "Mighty Mitts/Mighty_Mitts.entitlements" "$app"
 codesign --verify --strict "$app"

@@ -8,6 +8,11 @@ It assumes the left half is the peripheral and the right half is the central, as
 trackball on the right. If yours is the other way round, swap `leftLevel` and `rightLevel` in `AppDelegate.m`.
 `--` means there is no reading: the half is asleep, off or disconnected.
 
+The menu shows whether each half is connected and, if not, when it was last seen. It can also send a
+notification when a half has been gone for 30 seconds; turn that off with "Notify When a Half Disconnects".
+A half that falls asleep looks the same as one that is switched off or out of range. The left half is only
+visible through the right one, so when the right half goes, both show as not connected.
+
 Build it with Apple's command line tools (`xcode-select --install`), then copy the app to Applications:
 
 ```sh
@@ -15,7 +20,7 @@ Build it with Apple's command line tools (`xcode-select --install`), then copy t
 ditto "build/Mighty Mitts LR.app" "/Applications/Mighty Mitts LR.app"
 ```
 
-macOS asks for Bluetooth permission on first launch, and again after a rebuild that changes the app.
+macOS asks for Bluetooth and notification permission on first launch, and may ask again after a rebuild.
 
 The rest of this README is from the original project.
 
